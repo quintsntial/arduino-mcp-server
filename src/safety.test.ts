@@ -217,3 +217,16 @@ describe("safety preflight - NodeMCU ESP8266 board reference", () => {
     assert.equal(result.status, "blocked");
   });
 });
+
+describe("safety preflight - Pro Micro 3.3V/8MHz (evofw3 atmega32u4) board reference", () => {
+  test("the evofw3 FQBN with the 8 MHz and Pro Micro options resolves; the 16 MHz option does not", () => {
+    assert.equal(findBoardReferenceByFqbn("evofw3:avr:atmega32u4:cpu=8MHz,pinout=ProMicro")?.id, "pro_micro_3v3_8mhz_evofw3");
+    assert.equal(findBoardReferenceByFqbn("evofw3:avr:atmega32u4:cpu=16MHz,pinout=ProMicro"), null, "a 5V/16 MHz option must not get the 3.3V reference");
+  });
+
+  test("nothing wired: not blocked", () => {
+    const board = requireBoard("pro_micro_3v3_8mhz_evofw3");
+    assert.equal(board.logicVoltage, "3.3V");
+    assert.notEqual(runSafetyPreflight({ board, wiring: [] }).status, "blocked");
+  });
+});

@@ -693,6 +693,146 @@
         "https://arduino-esp8266.readthedocs.io/en/latest/boards.html#nodemcu-1-0-esp-12e-module",
         "https://github.com/esp8266/Arduino/blob/master/variants/nodemcu/pins_arduino.h"
       ]
+    },
+    {
+      "id": "pro_micro_3v3_8mhz_evofw3",
+      "displayName": "Pro Micro 3.3V / 8 MHz (ATmega32U4, Caterina bootloader; evofw3 board \"atmega32u4 (HW UART)\", cpu=8MHz, pinout=ProMicro)",
+      "aliases": [
+        "pro micro",
+        "promicro",
+        "pro micro 3.3v",
+        "pro micro 8mhz",
+        "evofw3 atmega32u4",
+        "evofw3 pro micro"
+      ],
+      "fqbnCandidates": [
+        "evofw3:avr:atmega32u4:cpu=8MHz,pinout=ProMicro"
+      ],
+      "mcu": "ATmega32U4",
+      "logicVoltage": "3.3V",
+      "operatingVoltage": "3.3V logic at 8 MHz; the 5V from USB is regulated down on the board (3.3V/8MHz variant). Do not apply 5V to I/O pins.",
+      "digitalPins": [
+        {
+          "name": "D0",
+          "capabilities": [
+            "RX"
+          ]
+        },
+        {
+          "name": "D1",
+          "capabilities": [
+            "TX"
+          ]
+        },
+        {
+          "name": "D2",
+          "capabilities": [
+            "SDA"
+          ]
+        },
+        {
+          "name": "D3",
+          "capabilities": [
+            "PWM",
+            "SCL"
+          ]
+        },
+        {
+          "name": "D4"
+        },
+        {
+          "name": "D5",
+          "capabilities": [
+            "PWM"
+          ]
+        },
+        {
+          "name": "D6",
+          "capabilities": [
+            "PWM"
+          ]
+        },
+        {
+          "name": "D7"
+        },
+        {
+          "name": "D8"
+        },
+        {
+          "name": "D9",
+          "capabilities": [
+            "PWM"
+          ]
+        },
+        {
+          "name": "D10",
+          "capabilities": [
+            "PWM"
+          ]
+        },
+        {
+          "name": "D14",
+          "capabilities": [
+            "MISO"
+          ]
+        },
+        {
+          "name": "D15",
+          "capabilities": [
+            "SCK"
+          ]
+        },
+        {
+          "name": "D16",
+          "capabilities": [
+            "MOSI"
+          ]
+        }
+      ],
+      "analogPins": [
+        {
+          "name": "A0"
+        },
+        {
+          "name": "A1"
+        },
+        {
+          "name": "A2"
+        },
+        {
+          "name": "A3"
+        }
+      ],
+      "pwmPins": [
+        "D3",
+        "D5",
+        "D6",
+        "D9",
+        "D10"
+      ],
+      "i2c": {
+        "sda": "D2",
+        "scl": "D3"
+      },
+      "spi": {
+        "miso": "D14",
+        "mosi": "D16",
+        "sck": "D15"
+      },
+      "uart": {
+        "hardware": [
+          "D0",
+          "D1"
+        ]
+      },
+      "notes": [
+        "Native USB (Caterina bootloader, avr109): the board enters its bootloader with a 1200 baud touch and appears on another port for a few seconds; the upload and backup tools do this themselves. Never open the port at 1200 baud by hand.",
+        "A program built for 16 MHz on this 8 MHz board stops USB: check build.f_cpu=8000000L before an upload.",
+        "Pin list follows the usual Pro Micro pinout (D0-D10, D14-D16, A0-A3); check it against the actual board before wiring."
+      ],
+      "referenceLinks": [
+        "https://github.com/ghoti57/evofw3/wiki"
+      ]
     }
   ]
 }

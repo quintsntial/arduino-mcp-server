@@ -28,6 +28,10 @@ import {
   backupFirmware,
   checkBackupGate,
   findBuiltImage,
+  prepareUploadRecord,
+  waitForPortWithUsb,
+  boardProperties,
+  portUsbIdentity,
   restoreFirmware,
   setUploadRecordBootMarker,
   writeUploadRecord,
@@ -861,6 +865,32 @@ interface UploadRecordTarget {
 }
 
 /**
+ * The upload record is also written when the backup check is off (BACKUP_BEFORE_UPLOAD not set, or
+ * backupOverrideApproved): the next gated upload can then tell what is on the board. Best effort: if the image
+ * or the board identity cannot be found there is no record, and the upload goes on.
+ */
+async function recordTargetFor(
+  config: ProjectConfig | null,
+  fqbn: string | undefined,
+  port: string,
+  sketchPath: string
+): Promise<UploadRecordTarget | undefined> {
+  try {
+    const prepared = await prepareUploadRecord(firmwareDeps, {
+      backupDir: config ? backupDirFor(undefined, config) : undefined,
+      fqbn,
+      port,
+      sketchPath
+    });
+    return "target" in prepared
+      ? { backupDir: prepared.target.backupDir, board: prepared.target.board, image: prepared.target.image, sketchPath }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * BACKUP_BEFORE_UPLOAD gate of the upload tools. Needs the compiled image (compile first). Returns a refusal
  * to send back, or a summary for the result (null when the project does not require backups). The gate
  * compares the part of the flash that the upload overwrites with the last upload and the newest backup,
@@ -875,10 +905,10 @@ async function backupGateForUpload(
   sketchPath: string
 ): Promise<{ refusal: ReturnType<typeof toToolResult> } | { summary: unknown; record?: UploadRecordTarget }> {
   if (!config?.backupBeforeUpload) {
-    return { summary: null };
+    return { summary: null, record: await recordTargetFor(config, fqbn, port, sketchPath) };
   }
   if (overrideApproved) {
-    return { summary: { required: true, overriddenByUser: true } };
+    return { summary: { required: true, overriddenByUser: true }, record: await recordTargetFor(config, fqbn, port, sketchPath) };
   }
   const backupDir = backupDirFor(undefined, config)!;
   const refuse = (errorCode: string | undefined, error: string | undefined, steps?: unknown) => ({
@@ -919,6 +949,7 @@ async function backupGateForUpload(
       lastUpload: gate.lastUpload,
       newBackup: gate.newBackup,
       region: gate.region,
+      resets: gate.resets,
       note: gate.note
     },
     record: gate.board ? { backupDir, board: gate.board, image: built.image, sketchPath } : undefined
@@ -1010,7 +1041,7 @@ Project settings: projects keep their board in tools/board.env (SKETCH_DIR, FQBN
 
 Safety:
 - Before any upload it must be known what the board's outputs drive (OUTPUTS=leds|low-voltage|mains). If unknown, ask the user; upload tools refuse until then. For mains, heaters or motors, get the user's explicit go-ahead for every single upload (confirmMains=true).
-- Never open a serial port at 1200 baud: it resets ATmega32U4 boards into the bootloader.
+- Never open a serial port at 1200 baud yourself: it resets ATmega32U4 boards into the bootloader. Only the upload, backup_firmware and restore_firmware code does that, for boards that need it (Pro Micro).
 - Never change fuses or burn bootloaders. Do not call install_arduino_cli unless the user asks.
 - If a port is busy outside this server, ask the user to close the Arduino IDE Serial Monitor.
 
@@ -2439,6 +2470,16 @@ server.registerTool(
           uploadArgs.push("--verify");
         }
 
+        // 1200 baud boards (Pro Micro): arduino-cli resets the board into its bootloader itself; afterwards the
+        // program port can have another name, so remember the USB ID and look for it after the upload.
+        let touchBoardUsb: Awaited<ReturnType<typeof portUsbIdentity>> = null;
+        if (fqbn && fqbn.split(":")[1] === "avr") {
+          const props = await boardProperties(firmwareDeps, fqbn);
+          if (props?.["upload.use_1200bps_touch"] === "true") {
+            touchBoardUsb = await portUsbIdentity(firmwareDeps, port);
+          }
+        }
+
         const uploadRaw = await runArduinoCli(arduinoConfig, uploadArgs, 300_000);
         if (!uploadRaw.ok) {
           return toToolResult(
@@ -2456,6 +2497,11 @@ server.registerTool(
         }
 
         const uploadRecord = "record" in backupGate ? recordUpload(backupGate.record) : null;
+        let programPortAfter: string | null = null;
+        if (touchBoardUsb) {
+          programPortAfter = await waitForPortWithUsb(firmwareDeps, touchBoardUsb, 15_000);
+        }
+        const monitorPort = programPortAfter ?? port;
         let readyMatched = true;
         let capture: MonitorCapture | null = null;
         let resetRequested = false;
@@ -2467,7 +2513,7 @@ server.registerTool(
           const mode: ResetMode = resetAfterUpload;
           if (shouldResetAfterUpload(mode, fqbn)) {
             resetRequested = true;
-            const outcome = await captureWithReset(process.env.ARDUINO_PYTHON_PATH?.trim() || "python3", port, readyBaudRate, {
+            const outcome = await captureWithReset(process.env.ARDUINO_PYTHON_PATH?.trim() || "python3", monitorPort, readyBaudRate, {
               timeoutMs: captureTimeoutMs,
               pattern: readyPattern,
               caseSensitive: readyCaseSensitive,
@@ -2487,7 +2533,7 @@ server.registerTool(
             captureMethod = "plain monitor after upload";
           }
           if (!capture) {
-            capture = await captureMonitor(arduinoConfig.cliPath, port, readyBaudRate, {
+            capture = await captureMonitor(arduinoConfig.cliPath, monitorPort, readyBaudRate, {
               timeoutMs: captureTimeoutMs,
               pattern: readyPattern,
               caseSensitive: readyCaseSensitive
@@ -2524,6 +2570,7 @@ server.registerTool(
               compile: compileSummary(compileStep),
               backup: backupGate.summary,
               uploadRecord,
+              programPortAfter: touchBoardUsb ? programPortAfter ?? "not found within 15 s (check list_connected_boards; recovery: connect RST to GND two times quickly)" : undefined,
               readyPattern: readyPattern ?? null,
               readyBaudRate,
               readyMatched,
@@ -2583,6 +2630,9 @@ function firmwareResult(command: string, result: Awaited<ReturnType<typeof backu
         sidecarPath: result.sidecarPath ?? null,
         verified: result.verified,
         sidecar: result.sidecar ?? null,
+        bootloader: result.bootloader,
+        programPortAfter: result.programPortAfter,
+        resets: result.resets,
         steps: result.steps
       },
       nextActions: result.ok ? extra?.nextActions : undefined

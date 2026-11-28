@@ -24,6 +24,14 @@ export interface FirmwareDeps {
   /** For tests: the PATH used to look for an esptool executable. */
   pathEnv?: string;
   now?: () => Date;
+  /** Python with pyserial, for the 1200 baud touch (default: ARDUINO_PYTHON_PATH, else python3). */
+  python?: string;
+  /** For tests: replaces the real wait between port polls. */
+  sleep?: (ms: number) => Promise<void>;
+  /** How long to wait for the bootloader port (default 10 s) and for the program port to come back (default 15 s). */
+  bootloaderWaitMs?: number;
+  programPortWaitMs?: number;
+  pollMs?: number;
 }
 
 export type FirmwareFamily = "avr" | "esp8266" | "esp32";
@@ -51,6 +59,10 @@ export interface FirmwareSidecar {
   image: { file: string; format: "ihex" | "bin"; bytes: number; sha256: string };
   tool: { name: "avrdude" | "esptool"; command: string; source: string; version: string | null };
   readBaud?: number;
+  /** Boards that reset into their bootloader with a 1200 baud touch (Pro Micro): where the bootloader appeared. */
+  bootloader?: { port: string; usb: UsbIdentity | null };
+  /** The program-mode port name is not stable on this board (it can change after a reset); do not match on it. */
+  portUnstable?: boolean;
 }
 
 export interface StepLog {
@@ -63,6 +75,10 @@ export interface StepLog {
 }
 
 export interface FirmwareOpResult {
+  /** 1200 baud boards: where the bootloader appeared, where the program port is after the operation, how many resets. */
+  bootloader?: { port: string; usb: UsbIdentity | null };
+  programPortAfter?: string;
+  resets?: number;
   ok: boolean;
   errorCode?: string;
   error?: string;
@@ -123,6 +139,10 @@ export interface AvrdudePlan {
   protocol: string;
   speed: string | null;
   version: string | null;
+  /** The board enters its bootloader with a 1200 baud touch and appears on another port (Leonardo/Micro/Pro Micro). */
+  touch1200: boolean;
+  /** Size of the application section (upload.maximum_size); the bootloader sits above it. */
+  maxAppBytes: number | null;
 }
 
 /** How to talk to an AVR board's bootloader, from its board properties. Nothing is hard-coded. */
@@ -130,12 +150,6 @@ export function avrdudePlan(props: Record<string, string>): { plan: AvrdudePlan 
   const uploadTool = props["upload.tool.default"] ?? props["upload.tool"];
   if (uploadTool && uploadTool !== "avrdude") {
     return { error: `This board uploads with "${uploadTool}", not avrdude; firmware backup supports avrdude boards only.` };
-  }
-  if (props["upload.use_1200bps_touch"] === "true") {
-    return {
-      error:
-        "This board enters its bootloader with a 1200 baud touch (e.g. Leonardo/Micro); firmware backup does not support that yet."
-    };
   }
   const cmd = toolProperty(props, "avrdude", "cmd.path");
   const config = toolProperty(props, "avrdude", "config.path");
@@ -158,7 +172,9 @@ export function avrdudePlan(props: Record<string, string>): { plan: AvrdudePlan 
       mcu: mcu!,
       protocol: protocol!,
       speed: props["upload.speed"] ?? null,
-      version: toolPath ? path.basename(toolPath) : null
+      version: toolPath ? path.basename(toolPath) : null,
+      touch1200: props["upload.use_1200bps_touch"] === "true",
+      maxAppBytes: Number(props["upload.maximum_size"]) > 0 ? Number(props["upload.maximum_size"]) : null
     }
   };
 }
@@ -245,6 +261,45 @@ export function intelHexStats(text: string): HexStats {
     return { valid: false, dataBytes, highestAddress: highest, allErased: false, allZero: false, problem: "no end-of-file record (truncated read?)" };
   }
   return { valid: true, dataBytes, highestAddress: highest, allErased: dataBytes > 0 && !anyNotFF, allZero: dataBytes > 0 && !anyNotZero };
+}
+
+/**
+ * An Intel HEX file with only the data below `limit` (addresses >= limit are dropped, records that cross the limit
+ * are cut). Used to write the application section of a Caterina board without touching its bootloader.
+ */
+export function intelHexBelow(text: string, limit: number): { hex: string; droppedBytes: number } {
+  const out: string[] = [];
+  let base = 0;
+  let dropped = 0;
+  const record = (bytes: number[]) => {
+    const sum = (0x100 - (bytes.reduce((acc, b) => acc + b, 0) & 0xff)) & 0xff;
+    return `:${[...bytes, sum].map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase()}`;
+  };
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith(":")) continue;
+    const bytes = Buffer.from(line.slice(1), "hex");
+    const len = bytes[0];
+    const addr = (bytes[1] << 8) | bytes[2];
+    const type = bytes[3];
+    if (type === 0x00) {
+      const start = base + addr;
+      const keep = Math.max(0, Math.min(len, limit - start));
+      dropped += len - keep;
+      if (keep > 0) {
+        const kept = [...bytes.subarray(4, 4 + keep)];
+        out.push(record([keep, (addr >> 8) & 0xff, addr & 0xff, 0x00, ...kept]));
+      }
+    } else if (type === 0x01) {
+      break;
+    } else {
+      if (type === 0x02) base = ((bytes[4] << 8) | bytes[5]) << 4;
+      if (type === 0x04) base = ((bytes[4] << 8) | bytes[5]) << 16;
+      out.push(line.toUpperCase());
+    }
+  }
+  out.push(":00000001FF");
+  return { hex: `${out.join("\n")}\n`, droppedBytes: dropped };
 }
 
 export function parseAvrSignature(output: string): string | undefined {
@@ -363,6 +418,8 @@ export interface BoardIdentity {
   port: string;
   usb: UsbIdentity | null;
   mac?: string;
+  /** 1200 baud boards: the program-mode port name can change after a reset, so it is not part of the identity. */
+  portUnstable?: boolean;
 }
 
 export type MatchStrength = "mac" | "fqbn+port+usb";
@@ -374,6 +431,7 @@ export interface BoardTagged {
   port: string;
   usb: UsbIdentity | null;
   mac?: string;
+  portUnstable?: boolean;
 }
 
 /**
@@ -389,7 +447,8 @@ export function sidecarMatchesBoard(sidecar: BoardTagged, board: BoardIdentity):
       !!board.usb?.vid &&
       sidecar.usb.vid.toLowerCase() === board.usb.vid.toLowerCase() &&
       (sidecar.usb.pid ?? "").toLowerCase() === (board.usb.pid ?? "").toLowerCase();
-    return sidecar.fqbn === board.fqbn && sidecar.port === board.port && usbMatch
+    const samePort = sidecar.port === board.port || (!!sidecar.portUnstable && !!board.portUnstable);
+    return sidecar.fqbn === board.fqbn && samePort && usbMatch
       ? { match: true, strength: "fqbn+port+usb" }
       : { match: false };
   }
@@ -515,6 +574,213 @@ export async function resolveEsptool(deps: FirmwareDeps, props: Record<string, s
   return null;
 }
 
+// ------------------------------------------------------------------ 1200 baud boards (Pro Micro)
+
+/**
+ * ATmega32U4 boards with native USB (Leonardo, Micro, Pro Micro; Caterina bootloader, avrdude protocol
+ * avr109) enter their bootloader when the program port is opened at 1200 baud and closed. The bootloader
+ * appears as a new port (or the same name again) and runs for about 8 s, so avrdude starts at once.
+ * This is the same thing arduino-cli does before an upload (upload.use_1200bps_touch, upload.wait_for_upload_port).
+ * Nothing else may open the port at 1200 baud.
+ */
+export const RECOVERY_TEXT =
+  "Recovery: connect RST to GND two times quickly (the bootloader then runs for about 8 s), then upload or restore again (build plan rev 8, Addendum B.3).";
+
+export interface PortEntry {
+  address: string;
+  usb: UsbIdentity | null;
+}
+
+/** Serial ports from `arduino-cli board list`; null when the list cannot be read. */
+export async function listPorts(deps: FirmwareDeps): Promise<PortEntry[] | null> {
+  const raw = await deps.run(deps.cliPath, ["board", "list", "--format", "json"], 60_000);
+  if (!raw.ok) return null;
+  try {
+    const parsed = JSON.parse(raw.stdout) as {
+      detected_ports?: Array<{ port?: { address?: string; protocol?: string; properties?: Record<string, string> } }>;
+    };
+    return (parsed.detected_ports ?? [])
+      .filter((e) => e.port?.address && (e.port.protocol ?? "serial") === "serial")
+      .map((e) => {
+        const props = e.port?.properties ?? {};
+        return {
+          address: e.port!.address!,
+          usb: props.vid ? { vid: props.vid, pid: props.pid ?? null, serialNumber: props.serialNumber || null } : null
+        };
+      });
+  } catch {
+    return null;
+  }
+}
+
+function sameUsbId(a: UsbIdentity | null, b: UsbIdentity | null): boolean {
+  return (
+    !!a?.vid &&
+    !!b?.vid &&
+    a.vid.toLowerCase() === b.vid.toLowerCase() &&
+    (a.pid ?? "").toLowerCase() === (b.pid ?? "").toLowerCase()
+  );
+}
+
+const TOUCH_1200_SCRIPT = `
+import sys, time
+sys.path = [p for p in sys.path if p not in ("", ".")]
+try:
+    import serial
+except Exception as e:
+    print("pyserial not available: %s" % e)
+    sys.exit(3)
+try:
+    ser = serial.Serial(sys.argv[1], 1200)
+    ser.dtr = False
+    time.sleep(0.1)
+    ser.close()
+except Exception as e:
+    print("1200 baud touch failed: %s" % e)
+    sys.exit(2)
+time.sleep(0.4)
+print("ok")
+`;
+
+function realSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** After an upload to a 1200 baud board: the port that shows this USB ID (the program port can have another name). */
+export async function waitForPortWithUsb(deps: FirmwareDeps, usb: UsbIdentity | null, timeoutMs = 15_000): Promise<string | null> {
+  if (!usb?.vid) return null;
+  const sleep = deps.sleep ?? realSleep;
+  const poll = deps.pollMs ?? 250;
+  let elapsed = 0;
+  const started = Date.now();
+  while (elapsed <= timeoutMs) {
+    const now = await listPorts(deps);
+    const hit = now?.find((p) => sameUsbId(p.usb, usb));
+    if (hit) return hit.address;
+    await sleep(poll);
+    elapsed = Math.max(elapsed + poll, Date.now() - started);
+  }
+  return null;
+}
+
+export interface BootloaderRun<T> {
+  ok: boolean;
+  errorCode?: string;
+  error?: string;
+  /** What the operation returned; undefined when the operation did not run. */
+  value?: T;
+  programPort: string;
+  programUsb: UsbIdentity | null;
+  bootloader?: { port: string; usb: UsbIdentity | null };
+  /** Where the program port is after the operation (it can have another name). */
+  programPortAfter?: string;
+  resets: number;
+}
+
+/**
+ * One bootloader entry for one operation: 1200 baud touch on the program port, wait for the bootloader port
+ * (up to 10 s), run `operation(bootloaderPort)` at once, then wait for the program port to come back
+ * (up to 15 s). If the bootloader port does not appear, the operation does not run.
+ */
+export async function runWithBootloader<T>(
+  deps: FirmwareDeps,
+  steps: StepLog[],
+  programPort: string,
+  operation: (bootloaderPort: string) => Promise<T>
+): Promise<BootloaderRun<T>> {
+  const sleep = deps.sleep ?? realSleep;
+  const poll = deps.pollMs ?? 250;
+  const out = (extra: Partial<BootloaderRun<T>>): BootloaderRun<T> => ({ ok: false, programPort, programUsb, resets, ...extra });
+  let resets = 0;
+  let programUsb: UsbIdentity | null = null;
+
+  const before = await listPorts(deps);
+  if (!before) return out({ errorCode: "PORT_LIST_FAILED", error: "arduino-cli board list failed, so the bootloader port cannot be found. Nothing was written." });
+  const programEntry = before.find((p) => p.address === programPort);
+  if (!programEntry) {
+    return out({ errorCode: "PORT_NOT_FOUND", error: `Port ${programPort} is not connected (arduino-cli board list). Check the cable and list_connected_boards.` });
+  }
+  programUsb = programEntry.usb;
+
+  // 1. The touch.
+  const python = deps.python ?? (process.env.ARDUINO_PYTHON_PATH?.trim() || "python3");
+  const touchRaw = await logged(deps, steps, "1200 baud touch", python, ["-c", TOUCH_1200_SCRIPT, programPort], 30_000);
+  resets = 1;
+  if (!touchRaw.ok) {
+    return out({ errorCode: "TOUCH_FAILED", error: `The 1200 baud touch on ${programPort} failed: ${tailOf(touchRaw, 300)} Nothing was written.` });
+  }
+
+  // 2. The bootloader port: a new port, or the program port again (it went away and came back, or shows another USB ID).
+  const waitMs = deps.bootloaderWaitMs ?? 10_000;
+  let elapsed = 0;
+  const started = Date.now();
+  let wentAway = false;
+  let found: PortEntry | null = null;
+  while (elapsed <= waitMs && !found) {
+    const now = await listPorts(deps);
+    if (now) {
+      const added = now.filter((p) => !before.some((b) => b.address === p.address));
+      const same = now.find((p) => p.address === programPort);
+      if (added.length > 0) {
+        found = added.find((p) => !programUsb?.vid || p.usb?.vid?.toLowerCase() === programUsb.vid.toLowerCase()) ?? added[0];
+      } else if (!same) {
+        wentAway = true;
+      } else if (wentAway || (programUsb?.vid && same.usb && !sameUsbId(same.usb, programUsb))) {
+        found = same;
+      }
+    }
+    if (!found) {
+      await sleep(poll);
+      elapsed = Math.max(elapsed + poll, Date.now() - started);
+    }
+  }
+  if (!found) {
+    return out({
+      errorCode: "BOOTLOADER_PORT_NOT_FOUND",
+      error: `After the 1200 baud touch no bootloader port appeared within ${Math.round(waitMs / 1000)} s (program port ${programPort}). Nothing was written. ${RECOVERY_TEXT}`
+    });
+  }
+  const bootloader = { port: found.address, usb: found.usb };
+
+  // 3. The operation, at once.
+  const value = await operation(found.address);
+
+  // 4. The program port comes back.
+  const returnMs = deps.programPortWaitMs ?? 15_000;
+  elapsed = 0;
+  const startedReturn = Date.now();
+  let back: PortEntry | null = null;
+  let gone = false;
+  // When the bootloader and the program show the same USB ID (or none), only "the bootloader port went away"
+  // or "another port name" tells that the program is back.
+  const indistinct = sameUsbId(bootloader.usb, programUsb) || !programUsb?.vid;
+  while (elapsed <= returnMs && !back) {
+    const now = await listPorts(deps);
+    if (now) {
+      const candidates = now.filter((p) => !programUsb?.vid || sameUsbId(p.usb, programUsb));
+      if (!now.some((p) => p.address === bootloader.port)) gone = true;
+      back = candidates.find((p) => !indistinct || gone || p.address !== bootloader.port) ?? null;
+    }
+    if (!back) {
+      await sleep(poll);
+      elapsed = Math.max(elapsed + poll, Date.now() - startedReturn);
+    }
+  }
+  if (!back) {
+    return {
+      ok: false,
+      errorCode: "PROGRAM_PORT_NOT_BACK",
+      error: `The program port did not come back within ${Math.round(returnMs / 1000)} s after the operation (bootloader port ${bootloader.port}, program port was ${programPort}). ${RECOVERY_TEXT}`,
+      value,
+      programPort,
+      programUsb,
+      bootloader,
+      resets
+    };
+  }
+  return { ok: true, value, programPort, programUsb, bootloader, programPortAfter: back.address, resets };
+}
+
 function ensureBackupDir(dir: string) {
   fs.mkdirSync(dir, { recursive: true });
   const ignore = path.join(dir, ".gitignore");
@@ -567,10 +833,23 @@ export async function backupFirmware(deps: FirmwareDeps, input: BackupInput): Pr
     }
     const plan = planned.plan;
     const imagePath = path.join(input.backupDir, `${base}.hex`);
-    const raw = await logged(deps, steps, "avrdude read flash", plan.cmd, avrdudeArgs(plan, input.port, "read", imagePath), 180_000);
+    let raw: CommandResult;
+    let touchRun: BootloaderRun<CommandResult> | null = null;
+    if (plan.touch1200) {
+      // Pro Micro: bootloader entry, then avrdude on the bootloader port.
+      touchRun = await runWithBootloader(deps, steps, input.port, (blPort) =>
+        logged(deps, steps, "avrdude read flash", plan.cmd, avrdudeArgs(plan, blPort, "read", imagePath), 180_000)
+      );
+      if (!touchRun.value) {
+        return { ...fail(touchRun.errorCode ?? "BOOTLOADER_FAILED", touchRun.error ?? "The bootloader could not be entered.", steps), resets: touchRun.resets };
+      }
+      raw = touchRun.value;
+    } else {
+      raw = await logged(deps, steps, "avrdude read flash", plan.cmd, avrdudeArgs(plan, input.port, "read", imagePath), 180_000);
+    }
     if (!raw.ok || !fs.existsSync(imagePath)) {
       fs.rmSync(imagePath, { force: true });
-      return fail("FLASH_READ_FAILED", `avrdude could not read the flash: ${tailOf(raw, 400)}`, steps);
+      return { ...fail("FLASH_READ_FAILED", `avrdude could not read the flash: ${tailOf(raw, 400)}${touchRun?.error ? ` ${touchRun.error}` : ""}`, steps), resets: touchRun?.resets };
     }
     const stats = intelHexStats(fs.readFileSync(imagePath, "utf8"));
     if (!stats.valid || stats.dataBytes === 0 || stats.allErased || stats.allZero) {
@@ -582,7 +861,7 @@ export async function backupFirmware(deps: FirmwareDeps, input: BackupInput): Pr
           : stats.allErased
             ? "every byte is 0xFF: the flash is empty, or read-protected by lock bits"
             : "every byte is 0x00: the flash is read-protected by lock bits";
-      return fail("FLASH_UNREADABLE", `The flash read back unusable data, so no backup was saved: ${why}.`, steps);
+      return { ...fail("FLASH_UNREADABLE", `The flash read back unusable data, so no backup was saved: ${why}.`, steps), resets: touchRun?.resets };
     }
     const sidecar: FirmwareSidecar = {
       formatVersion: 1,
@@ -591,22 +870,40 @@ export async function backupFirmware(deps: FirmwareDeps, input: BackupInput): Pr
       family,
       fqbn: input.fqbn,
       port: input.port,
-      usb,
+      usb: touchRun?.programUsb ?? usb,
       mcu: plan.mcu,
       deviceSignature: parseAvrSignature(`${raw.stdout}\n${raw.stderr}`),
       flashSizeBytes: avrFlashBytes(plan.mcu),
       image: { file: path.basename(imagePath), format: "ihex", bytes: fs.statSync(imagePath).size, sha256: sha256File(imagePath) },
-      tool: { name: "avrdude", command: plan.cmd, source: "installed core", version: plan.version }
+      tool: { name: "avrdude", command: plan.cmd, source: "installed core", version: plan.version },
+      ...(touchRun?.bootloader ? { bootloader: touchRun.bootloader, portUnstable: true } : {})
     };
     const sidecarPath = path.join(input.backupDir, `${base}.json`);
     fs.writeFileSync(sidecarPath, `${JSON.stringify(sidecar, null, 2)}\n`);
+    const notes = [`${stats.dataBytes} bytes of flash data read (highest address 0x${stats.highestAddress.toString(16)}).`];
+    if (touchRun && !touchRun.ok) {
+      // The backup is saved, but the board is not back: report it as an error.
+      return {
+        ok: false,
+        errorCode: touchRun.errorCode,
+        error: `${touchRun.error} (The backup itself was saved: ${imagePath}.)`,
+        imagePath,
+        sidecarPath,
+        sidecar,
+        bootloader: touchRun.bootloader,
+        resets: touchRun.resets,
+        steps,
+        notes
+      };
+    }
     return {
       ok: true,
       imagePath,
       sidecarPath,
       sidecar,
       steps,
-      notes: [`${stats.dataBytes} bytes of flash data read (highest address 0x${stats.highestAddress.toString(16)}).`]
+      notes,
+      ...(touchRun ? { bootloader: touchRun.bootloader, programPortAfter: touchRun.programPortAfter, resets: touchRun.resets } : {})
     };
   }
 
@@ -713,13 +1010,46 @@ export async function restoreFirmware(deps: FirmwareDeps, input: RestoreInput): 
     if (problems.length > 0) {
       return fail("BACKUP_MISMATCH", `${problems.join(" ")} Nothing was written.`, steps);
     }
-    const raw = await logged(deps, steps, "avrdude write flash", planned.plan.cmd, avrdudeArgs(planned.plan, input.port, "write", imagePath), 300_000);
+    let raw: CommandResult;
+    let touchRun: BootloaderRun<CommandResult> | null = null;
+    if (planned.plan.touch1200) {
+      // A backup of a Caterina board holds the whole flash, bootloader included. The bootloader is never written:
+      // only the application section (below upload.maximum_size) goes back.
+      let writeFile = imagePath;
+      let tempDir: string | null = null;
+      if (planned.plan.maxAppBytes) {
+        const cut = intelHexBelow(fs.readFileSync(imagePath, "utf8"), planned.plan.maxAppBytes);
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "flash-restore-"));
+        writeFile = path.join(tempDir, "application-only.hex");
+        fs.writeFileSync(writeFile, cut.hex);
+        if (cut.droppedBytes > 0) {
+          notes.push(`The bootloader area (from 0x${planned.plan.maxAppBytes.toString(16)}, ${cut.droppedBytes} bytes in the backup) was not written; only the application section was restored.`);
+        }
+      }
+      try {
+        touchRun = await runWithBootloader(deps, steps, input.port, (blPort) =>
+          logged(deps, steps, "avrdude write flash", planned.plan.cmd, avrdudeArgs(planned.plan, blPort, "write", writeFile), 300_000)
+        );
+      } finally {
+        if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+      if (!touchRun.value) {
+        return { ...fail(touchRun.errorCode ?? "BOOTLOADER_FAILED", touchRun.error ?? "The bootloader could not be entered.", steps), resets: touchRun.resets };
+      }
+      raw = touchRun.value;
+    } else {
+      raw = await logged(deps, steps, "avrdude write flash", planned.plan.cmd, avrdudeArgs(planned.plan, input.port, "write", imagePath), 300_000);
+    }
     if (!raw.ok) {
-      return fail("FLASH_WRITE_FAILED", `avrdude failed: ${tailOf(raw, 400)}`, steps);
+      return { ...fail("FLASH_WRITE_FAILED", `avrdude failed: ${tailOf(raw, 400)}${touchRun?.error ? ` ${touchRun.error}` : ""}`, steps), resets: touchRun?.resets };
     }
     const verified = /verified/i.test(`${raw.stdout}\n${raw.stderr}`);
     if (!verified) notes.push("avrdude finished, but its output did not confirm verification.");
-    return { ok: true, imagePath, sidecarPath: input.sidecarPath, sidecar, verified, steps, notes };
+    const touchInfo = touchRun ? { bootloader: touchRun.bootloader, programPortAfter: touchRun.programPortAfter, resets: touchRun.resets } : {};
+    if (touchRun && !touchRun.ok) {
+      return { ok: false, errorCode: touchRun.errorCode, error: touchRun.error, imagePath, sidecarPath: input.sidecarPath, sidecar, verified, steps, notes, ...touchInfo };
+    }
+    return { ok: true, imagePath, sidecarPath: input.sidecarPath, sidecar, verified, steps, notes, ...touchInfo };
   }
 
   if (family === "esp8266" || family === "esp32") {
@@ -840,6 +1170,7 @@ export function writeUploadRecord(deps: Pick<FirmwareDeps, "now">, input: WriteU
     port: input.board.port,
     usb: input.board.usb,
     ...(input.board.mac ? { mac: input.board.mac } : {}),
+    ...(input.board.portUnstable ? { portUnstable: true } : {}),
     sketchPath: input.sketchPath ?? null,
     bootMarker: input.bootMarker ?? null,
     image: {
@@ -882,6 +1213,60 @@ export async function findBuiltImage(
   return { image: { path: file, format } };
 }
 
+/**
+ * ESP8266 core menu "wipe": none = only the sketch is written, sdk = also the Wi-Fi settings, all = the whole flash.
+ * Anything but none overwrites more than the program region, so the gate then needs the full flash saved.
+ */
+export function espWipeOption(fqbn: string | undefined): string | null {
+  const match = fqbn?.match(/(?:^|[:,])wipe=([^,:]+)/);
+  return match ? match[1] : null;
+}
+
+export function erasesMoreThanSketch(fqbn: string | undefined): boolean {
+  const wipe = espWipeOption(fqbn);
+  return wipe !== null && wipe.toLowerCase() !== "none";
+}
+
+/** Which board is on a port: USB identity, and for ESP the MAC. Null with a reason when it cannot be told. */
+export async function identifyBoard(
+  deps: FirmwareDeps,
+  fqbn: string,
+  port: string
+): Promise<{ board: BoardIdentity } | { error: string }> {
+  const family = familyFromFqbn(fqbn);
+  if (!family) return { error: `No board identity for ${fqbn}.` };
+  const usb = await portUsbIdentity(deps, port);
+  if (family === "avr") {
+    const props = await boardProperties(deps, fqbn);
+    return { board: { family, fqbn, port, usb, ...(props?.["upload.use_1200bps_touch"] === "true" ? { portUnstable: true } : {}) } };
+  }
+  const esptool = await resolveEsptool(deps, await boardProperties(deps, fqbn));
+  if (!esptool) return { error: "No esptool found, so the MAC address of the board cannot be read." };
+  const cmds = esptoolCommands(esptool.version?.major ?? 4);
+  const raw = await deps.run(esptool.command, [...esptool.prefixArgs, "--port", port, cmds.readMac], 60_000);
+  const mac = raw.ok ? parseFlashId(`${raw.stdout}\n${raw.stderr}`).mac : undefined;
+  if (!mac) return { error: `The MAC address of the board on ${port} could not be read.` };
+  return { board: { family, fqbn, port, usb, mac } };
+}
+
+/**
+ * Everything writeUploadRecord needs, found before an upload: the built image and the board identity.
+ * Used by the upload tools when the backup check is off (BACKUP_BEFORE_UPLOAD not set, or the override), so
+ * the next checked upload still knows what is on the board. Best effort: a reason is returned instead of a target.
+ */
+export async function prepareUploadRecord(
+  deps: FirmwareDeps,
+  input: { backupDir: string | undefined; fqbn: string | undefined; port: string; sketchPath: string }
+): Promise<{ target: WriteUploadRecordInput } | { reason: string }> {
+  if (!input.backupDir) return { reason: "no backup folder (no project settings)" };
+  if (!input.fqbn) return { reason: "no FQBN" };
+  const built = await findBuiltImage(deps, input.sketchPath, input.fqbn);
+  if ("error" in built) return { reason: built.error };
+  const identified = await identifyBoard(deps, input.fqbn, input.port);
+  if ("error" in identified) return { reason: identified.error };
+  return { target: { backupDir: input.backupDir, board: identified.board, image: built.image, sketchPath: input.sketchPath } };
+}
+
 export interface BackupGateResult {
   ok: boolean;
   errorCode?: string;
@@ -899,6 +1284,8 @@ export interface BackupGateResult {
   /** The board, for the upload record. */
   board?: BoardIdentity;
   note?: string;
+  /** 1200 baud boards: how many bootloader entries (resets) the check needed. */
+  resets?: number;
   steps?: StepLog[];
 }
 
@@ -963,10 +1350,12 @@ export async function checkBackupGate(
     };
   }
   const fqbn = input.fqbn;
+  let resets = 0; // 1200 baud boards: bootloader entries (resets) of this check
   const checkFailed = (error: string): BackupGateResult => ({
     ok: false,
     errorCode: "FLASH_CHECK_FAILED",
     error: `BACKUP_BEFORE_UPLOAD is set, but the flash of the board on ${input.port} could not be compared with its backup: ${error} Nothing was uploaded.`,
+    ...(resets > 0 ? { resets } : {}),
     steps
   });
 
@@ -985,8 +1374,11 @@ export async function checkBackupGate(
     newHighestAddress = stats.highestAddress;
     imageBytes = stats.highestAddress + 1;
   }
+  // ESP8266 menu "wipe" other than "only sketch": the upload erases more than the program region, so the
+  // whole flash must be saved (compared with a full backup, or saved by a new backup).
+  const fullWipe = family !== "avr" && erasesMoreThanSketch(input.fqbn);
   const regionBytes = family === "avr" ? imageBytes : espRegionBytes(imageBytes);
-  const region = { offset: 0, bytes: regionBytes };
+  let region = { offset: 0, bytes: regionBytes };
 
   // Which board.
   const usb = await portUsbIdentity(deps, input.port);
@@ -1014,12 +1406,22 @@ export async function checkBackupGate(
     if ("error" in planned) return checkFailed(planned.error);
     avrPlan = planned.plan;
   }
-  const board: BoardIdentity = { family, fqbn, port: input.port, usb, mac };
+  const board: BoardIdentity = { family, fqbn, port: input.port, usb, mac, ...(avrPlan?.touch1200 ? { portUnstable: true } : {}) };
   const weakNote = family === "avr" ? AVR_WEAK_MATCH_NOTE : undefined;
 
   const verify = async (bytes: Buffer, name: string): Promise<VerifyOutcome> =>
     withTempFile(bytes, name, async (file) => {
       if (family === "avr") {
+        if (avrPlan!.touch1200) {
+          // Pro Micro: bootloader entry, then avrdude verify on the bootloader port.
+          const run = await runWithBootloader(deps, steps, input.port, (blPort) =>
+            logged(deps, steps, "avrdude verify flash", avrPlan!.cmd, avrdudeArgs(avrPlan!, blPort, "verify", file), 180_000)
+          );
+          resets += run.resets;
+          if (!run.value) return { outcome: "error", detail: run.error ?? "the bootloader could not be entered." };
+          if (!run.ok) return { outcome: "error", detail: run.error ?? "the program port did not come back." };
+          return classifyAvrdudeVerify(run.value);
+        }
         const raw = await logged(deps, steps, "avrdude verify flash", avrPlan!.cmd, avrdudeArgs(avrPlan!, input.port, "verify", file), 180_000);
         return classifyAvrdudeVerify(raw);
       }
@@ -1035,7 +1437,7 @@ export async function checkBackupGate(
     });
 
   // 1. The last upload of this server to this board.
-  const last = findLastUpload(input.backupDir, board);
+  const last = fullWipe ? null : findLastUpload(input.backupDir, board); // a program record never covers the whole flash
   if (last) {
     const imageFile = path.join(uploadsDir(input.backupDir), last.record.image.file);
     if (sha256File(imageFile) === last.record.image.sha256) {
@@ -1056,6 +1458,7 @@ export async function checkBackupGate(
           return {
             ok: true,
             comparison: "last-upload",
+            resets,
             lastUpload: { recordPath: last.recordPath, createdAt: last.record.createdAt, bootMarker: last.record.bootMarker },
             region,
             board,
@@ -1076,6 +1479,13 @@ export async function checkBackupGate(
       if (family === "avr") {
         const stats = intelHexStats(fs.readFileSync(imageFile, "utf8"));
         if (stats.valid && newHighestAddress <= stats.highestAddress) candidate = fs.readFileSync(imageFile);
+      } else if (fullWipe) {
+        // the whole flash: the backup must hold all of it
+        const whole = fs.readFileSync(imageFile);
+        if (backup.sidecar.flashSizeBytes && whole.length === backup.sidecar.flashSizeBytes) {
+          candidate = whole;
+          region = { offset: 0, bytes: whole.length };
+        }
       } else {
         candidate = readPrefix(imageFile, regionBytes);
       }
@@ -1086,6 +1496,7 @@ export async function checkBackupGate(
           return {
             ok: true,
             comparison: "backup",
+            resets,
             matched: { sidecarPath: backup.sidecarPath, strength: backup.strength, createdAt: backup.sidecar.createdAt },
             region,
             board,
@@ -1122,8 +1533,9 @@ export async function checkBackupGate(
   return {
     ok: true,
     comparison: "new-backup",
+    resets: resets + (made.resets ?? 0),
     newBackup: { sidecarPath: made.sidecarPath, imagePath: made.imagePath, bytes: made.sidecar.image.bytes, sha256: made.sidecar.image.sha256 },
-    region,
+    region: fullWipe && made.sidecar.flashSizeBytes ? { offset: 0, bytes: made.sidecar.flashSizeBytes } : region,
     board,
     note: weakNote,
     steps

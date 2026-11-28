@@ -127,7 +127,21 @@ the address range of the new image, compared with `avrdude` verify. If neither m
 and then uploads (a full ESP read takes several minutes); if the backup or a comparison fails, nothing is uploaded
 (`BACKUP_REQUIRED`, `FLASH_CHECK_FAILED`). The upload result reports `backup.comparison` = `last-upload`, `backup` or
 `new-backup`. After each gated upload the image and a record (board, sketch, FQBN, boot marker, sha256, UTC time) are
-saved in `uploads/`. `backupOverrideApproved=true` skips all of this, after the user approved it. Erasing flash, fuses/eFuses and bootloaders are out of scope.
+saved in `uploads/` (also when the check is off or overridden, so the next checked upload knows what is on the board).
+`backupOverrideApproved=true` skips the check, after the user approved it. An ESP8266 FQBN with a `wipe` option other
+than `none` erases more than the program, so then the whole flash must be saved: only a full backup that equals the
+flash counts (a program record does not), else a new full backup is made.
+
+**1200 baud boards (Leonardo, Micro, Pro Micro; `upload.use_1200bps_touch=true`, Caterina/avr109):** backup, the
+upload check (verify) and `restore_firmware` first enter the bootloader: the program port is opened at 1200 baud and
+closed (pyserial under `python3`, like the ESP reset helper), the server waits up to 10 s for the bootloader port (a new
+port, or the same name with another USB ID) and starts avrdude at once, then waits up to 15 s for the program port to
+come back. If the bootloader port does not appear, avrdude is not called and nothing is written or uploaded. If the
+program port does not come back, the result is an error with the recovery (RST to GND two times quickly). The sidecar
+records the program-mode USB ID (the identity; the port name is not stable on these boards) and the bootloader port and
+USB ID. Results report `resets` (bootloader entries) and `programPortAfter`. A backup of these boards holds the whole
+flash, bootloader included; `restore_firmware` never writes the bootloader: only the application section (below
+`upload.maximum_size`) goes back, and the result says how many bytes of the bootloader area were skipped. Erasing flash, fuses/eFuses and bootloaders are out of scope.
 
 **Resources:**
 - `arduino://boards/reference` — structured board pin/capability reference

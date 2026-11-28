@@ -14,15 +14,21 @@ import {
   checkBackupGate,
   chipFamily,
   esptoolCandidates,
+  erasesMoreThanSketch,
   espRegionBytes,
+  espWipeOption,
   esptoolCommands,
   familyFromFqbn,
   findLastUpload,
+  intelHexBelow,
   intelHexStats,
   parseAvrSignature,
   parseEsptoolVersion,
   parseFlashId,
   parseProperties,
+  prepareUploadRecord,
+  readSidecar,
+  RECOVERY_TEXT,
   restoreFirmware,
   restoreProblems,
   sidecarMatchesBoard,
@@ -102,7 +108,9 @@ describe("pure helpers", () => {
 
   test("avrdude plan refuses boards it cannot handle", () => {
     const touch = avrdudePlan(parseProperties(`${NANO_OLD_PROPS}upload.use_1200bps_touch=true\n`));
-    assert.ok("error" in touch && /1200 baud/.test(touch.error));
+    assert.ok("plan" in touch && touch.plan.touch1200 === true, "1200 baud boards are supported now");
+    const plain = avrdudePlan(parseProperties(NANO_OLD_PROPS));
+    assert.ok("plan" in plain && plain.plan.touch1200 === false);
     const other = avrdudePlan(parseProperties("upload.tool.default=bossac\nbuild.mcu=cortex-m0plus\n"));
     assert.ok("error" in other && /bossac/.test(other.error));
   });
@@ -120,6 +128,18 @@ describe("pure helpers", () => {
     // Extended linear address record moves the base to 0x10000.
     const ext = intelHexStats(`:020000040001F9\n${hexOf([0xaa])}`);
     assert.equal(ext.highestAddress, 0x10000);
+  });
+
+  test("intelHexBelow drops everything from the limit up, cuts a record at the limit, keeps valid checksums", () => {
+    const cut = intelHexBelow(hexOf([1, 2, 3, 4, ...Array(28).fill(5)]), 20);
+    assert.equal(cut.droppedBytes, 12);
+    const stats = intelHexStats(cut.hex);
+    assert.equal(stats.valid, true);
+    assert.equal(stats.dataBytes, 20);
+    assert.equal(stats.highestAddress, 19);
+    const none = intelHexBelow(hexOf(Array(32).fill(7), 0x7000), 0x7000);
+    assert.equal(none.droppedBytes, 32);
+    assert.equal(intelHexStats(none.hex).dataBytes, 0);
   });
 
   test("AVR device signature", () => {
@@ -638,5 +658,420 @@ describe("upload gate: the flash content must be restorable", () => {
     const broken = await avrGate(avrImage(Array(32).fill(0x22)));
     assert.equal(broken.ok, false);
     assert.equal(broken.errorCode, "FLASH_CHECK_FAILED");
+  });
+});
+
+const PROMICRO_PROPS = `build.mcu=atmega32u4
+upload.protocol=avr109
+upload.speed=57600
+upload.tool=avrdude
+upload.tool.default=avrdude
+upload.use_1200bps_touch=true
+upload.wait_for_upload_port=true
+upload.maximum_size=28672
+tools.avrdude.path=/A15/packages/arduino/tools/avrdude/8.0.0-arduino1
+tools.avrdude.cmd.path={path}/bin/avrdude
+tools.avrdude.config.path={path}/etc/avrdude.conf
+`;
+
+describe("1200 baud boards (Pro Micro): bootloader entry for backup, verify, restore and the upload gate", () => {
+  const PROG = "/dev/cu.usbmodem2401";
+  const BL_NEW = "/dev/cu.usbmodem2301";
+  const FQBN = "evofw3:avr:atmega32u4:cpu=8MHz,pinout=ProMicro";
+  const avrdude = "/A15/packages/arduino/tools/avrdude/8.0.0-arduino1/bin/avrdude";
+  const PROGRAM_USB = { vid: "0x1B4F", pid: "0x9204", serialNumber: "" };
+  const BOOT_USB = { vid: "0x1B4F", pid: "0x9205", serialNumber: "" };
+
+  let dir: string;
+  let work: string;
+  let phase: "program" | "bootloader-new" | "bootloader-same" | "none";
+  let blMode: "new" | "same" | "never";
+  let returnMode: "back" | "never";
+  let flash: number[];
+  let calls: string[]; // ordered: "touch", "avrdude read|verify|write <port>"
+  let touches: number;
+  let touchFails: boolean;
+  let highestWritten: number;
+
+  const portsNow = () => {
+    const entry = (address: string, usb: { vid: string; pid: string; serialNumber: string }) => ({ port: { address, protocol: "serial", properties: usb } });
+    if (phase === "program") return [entry(PROG, PROGRAM_USB)];
+    if (phase === "bootloader-new") return [entry(BL_NEW, BOOT_USB)];
+    if (phase === "bootloader-same") return [entry(PROG, BOOT_USB)];
+    return [];
+  };
+
+  const deps = (): FirmwareDeps => ({
+    cliPath: "arduino-cli",
+    pathEnv: "",
+    fileExists: () => false,
+    python: "python3",
+    sleep: async () => undefined,
+    pollMs: 250,
+    bootloaderWaitMs: 2000,
+    programPortWaitMs: 2000,
+    now: () => new Date(2026, 10, 28, 9, 0, calls.length),
+    run: async (command, args) => {
+      if (command === "arduino-cli" && args[0] === "board" && args[1] === "list") return ok(JSON.stringify({ detected_ports: portsNow() }));
+      if (command === "arduino-cli" && args[1] === "details") return args[3]?.startsWith("evofw3:avr") ? ok(PROMICRO_PROPS) : failed("platform not installed");
+      if (command === "python3" && args[0] === "-c") {
+        calls.push("touch");
+        touches++;
+        if (touchFails) return failed("1200 baud touch failed: could not open port");
+        assert.equal(args[args.length - 1], PROG, "the touch is done on the program port");
+        phase = blMode === "never" ? "program" : blMode === "new" ? "bootloader-new" : "bootloader-same";
+        return ok("ok");
+      }
+      if (command === avrdude) {
+        const portArg = args.find((a) => a.startsWith("-P"))!.slice(2);
+        const finish = () => {
+          phase = returnMode === "back" ? "program" : "none";
+        };
+        const read = args.find((a) => a.startsWith("-Uflash:r:"));
+        if (read) {
+          calls.push(`avrdude read ${portArg}`);
+          fs.writeFileSync(read.slice("-Uflash:r:".length, -2), hexOf(flash));
+          finish();
+          return ok("", "avrdude: Device signature = 1E 95 87 (ATmega32U4)\nAvrdude done.  Thank you.");
+        }
+        const verify = args.find((a) => a.startsWith("-Uflash:v:"));
+        if (verify) {
+          calls.push(`avrdude verify ${portArg}`);
+          const wanted = hexBytes(fs.readFileSync(verify.slice("-Uflash:v:".length, -2), "utf8"));
+          finish();
+          for (const [addr, value] of wanted) {
+            if (flash[addr] !== value) return failed("avrdude: verification mismatch");
+          }
+          return ok("", `${wanted.size} bytes of flash verified\nAvrdude done.  Thank you.`);
+        }
+        const write = args.find((a) => a.startsWith("-Uflash:w:"));
+        if (write) {
+          calls.push(`avrdude write ${portArg}`);
+          const data = hexBytes(fs.readFileSync(write.slice("-Uflash:w:".length, -2), "utf8"));
+          for (const [addr, value] of data) {
+            flash[addr] = value;
+            highestWritten = Math.max(highestWritten, addr);
+          }
+          finish();
+          return ok("", `${data.size} bytes of flash verified\nAvrdude done.  Thank you.`);
+        }
+      }
+      return failed(`unexpected command ${command} ${args.join(" ")}`);
+    }
+  });
+
+  const image = (data: number[]): UploadImage => {
+    const file = path.join(work, `pm-${data.length}-${data[0]}.hex`);
+    fs.writeFileSync(file, hexOf(data));
+    return { path: file, format: "ihex" };
+  };
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "pm-backups-"));
+    work = fs.mkdtempSync(path.join(os.tmpdir(), "pm-images-"));
+    phase = "program";
+    blMode = "new";
+    returnMode = "back";
+    flash = [...Array(64).fill(0x11), ...Array(192).fill(0xff)];
+    calls = [];
+    touches = 0;
+    touchFails = false;
+    highestWritten = -1;
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  });
+
+  test("backup: touch, bootloader port appears, avrdude reads on the bootloader port, program port comes back", async () => {
+    const result = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir, label: "promicro-factory" });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(calls, ["touch", `avrdude read ${BL_NEW}`]);
+    assert.equal(result.resets, 1);
+    assert.equal(result.programPortAfter, PROG);
+    assert.deepEqual(result.bootloader, { port: BL_NEW, usb: { vid: "0x1B4F", pid: "0x9205", serialNumber: null } });
+    // the sidecar identity is the program mode; the bootloader is recorded next to it
+    const sidecar = readSidecar(result.sidecarPath!)!;
+    assert.equal(sidecar.port, PROG);
+    assert.equal(sidecar.usb?.pid, "0x9204");
+    assert.equal(sidecar.bootloader?.port, BL_NEW);
+    assert.equal(sidecar.bootloader?.usb?.pid, "0x9205");
+    assert.equal(sidecar.portUnstable, true);
+    assert.equal(sidecar.mcu, "atmega32u4");
+    assert.deepEqual(result.steps.map((st) => st.step), ["1200 baud touch", "avrdude read flash"]);
+  });
+
+  test("the bootloader can come up under the same port name (other USB ID)", async () => {
+    blMode = "same";
+    const result = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(calls, ["touch", `avrdude read ${PROG}`]);
+    assert.equal(result.bootloader?.usb?.pid, "0x9205");
+  });
+
+  test("the bootloader port does not appear: no avrdude call, error with the reason (backup)", async () => {
+    blMode = "never";
+    const result = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    assert.equal(result.ok, false);
+    assert.equal(result.errorCode, "BOOTLOADER_PORT_NOT_FOUND");
+    assert.match(result.error!, /no bootloader port appeared/);
+    assert.match(result.error!, /Nothing was written/);
+    assert.deepEqual(calls, ["touch"], "no avrdude");
+    assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith(".hex")).length, 0);
+  });
+
+  test("the touch fails or the program port is missing: no avrdude call", async () => {
+    touchFails = true;
+    const failedTouch = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    assert.equal(failedTouch.errorCode, "TOUCH_FAILED");
+    assert.ok(!calls.some((c) => c.startsWith("avrdude")));
+    touchFails = false;
+    phase = "none";
+    calls = [];
+    const missing = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    assert.equal(missing.errorCode, "PORT_NOT_FOUND");
+    assert.deepEqual(calls, []);
+  });
+
+  test("the program port does not come back: error with the recovery text (the backup file is kept)", async () => {
+    returnMode = "never";
+    const result = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    assert.equal(result.ok, false);
+    assert.equal(result.errorCode, "PROGRAM_PORT_NOT_BACK");
+    assert.ok(result.error!.includes(RECOVERY_TEXT));
+    assert.match(result.error!, /RST to GND two times quickly/);
+    assert.ok(result.imagePath && fs.existsSync(result.imagePath), "the backup read was fine and is kept");
+  });
+
+  test("restore: bootloader entry, write on the bootloader port, program port back, existing checks stay", async () => {
+    const made = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    flash = [...Array(64).fill(0x99), ...Array(192).fill(0xff)]; // another program now
+    calls = [];
+    const restored = await restoreFirmware(deps(), { sidecarPath: made.sidecarPath!, fqbn: FQBN, port: PROG });
+    assert.equal(restored.ok, true, restored.error);
+    assert.deepEqual(calls, ["touch", `avrdude write ${BL_NEW}`]);
+    assert.equal(restored.verified, true);
+    assert.equal(restored.programPortAfter, PROG);
+    assert.equal(restored.resets, 1);
+    assert.equal(flash[0], 0x11);
+    // the bootloader does not appear: nothing is written
+    blMode = "never";
+    calls = [];
+    const refused = await restoreFirmware(deps(), { sidecarPath: made.sidecarPath!, fqbn: FQBN, port: PROG });
+    assert.equal(refused.errorCode, "BOOTLOADER_PORT_NOT_FOUND");
+    assert.ok(!calls.some((c) => c.startsWith("avrdude")));
+    // other MCU in the sidecar: refused before any reset
+    blMode = "new";
+    calls = [];
+    const sidecar = readSidecar(made.sidecarPath!)!;
+    fs.writeFileSync(made.sidecarPath!, JSON.stringify({ ...sidecar, mcu: "atmega328p", flashSizeBytes: 32768 }));
+    const mismatch = await restoreFirmware(deps(), { sidecarPath: made.sidecarPath!, fqbn: FQBN, port: PROG });
+    assert.equal(mismatch.errorCode, "BACKUP_MISMATCH");
+    assert.deepEqual(calls, []);
+  });
+
+  test("restore never writes the bootloader: only the application section goes back", async () => {
+    flash = [...Array(64).fill(0x11), ...Array(0x7000 - 64).fill(0xff), ...Array(256).fill(0xaa), ...Array(0x8000 - 0x7000 - 256).fill(0xff)];
+    const made = await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    assert.ok(fs.readFileSync(made.imagePath!, "utf8").includes(":10700000AAAA"), "the backup holds the bootloader area");
+    flash = [...Array(64).fill(0x99), ...Array(0x7000 - 64).fill(0xff), ...Array(256).fill(0xbb), ...Array(0x8000 - 0x7000 - 256).fill(0xff)];
+    calls = [];
+    const restored = await restoreFirmware(deps(), { sidecarPath: made.sidecarPath!, fqbn: FQBN, port: PROG });
+    assert.equal(restored.ok, true, restored.error);
+    assert.ok(highestWritten < 0x7000, `nothing at or above 0x7000 was written (highest ${highestWritten})`);
+    assert.equal(flash[0], 0x11, "the application is back");
+    assert.equal(flash[0x7000], 0xbb, "the bootloader area was left alone");
+    assert.match(restored.notes.join(" "), /bootloader area .* was not written/);
+  });
+
+  test("gate: the flash holds the newest backup -> backup (one bootloader entry, verify on the bootloader port)", async () => {
+    await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    calls = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN, port: PROG, backupDir: dir, image: image(Array(32).fill(0x22)) });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.comparison, "backup");
+    assert.equal(result.resets, 1);
+    assert.deepEqual(calls, ["touch", `avrdude verify ${BL_NEW}`]);
+  });
+
+  test("gate: the flash holds the last upload -> last-upload; a program port with another name still matches", async () => {
+    await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    flash = [...Array(64).fill(0x33), ...Array(192).fill(0xff)];
+    const uploaded = image(Array(64).fill(0x33));
+    writeUploadRecord(deps(), {
+      backupDir: dir,
+      board: { family: "avr", fqbn: FQBN, port: "/dev/cu.usbmodem9999", usb: { vid: "0x1B4F", pid: "0x9204", serialNumber: null }, portUnstable: true },
+      image: uploaded
+    });
+    calls = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN, port: PROG, backupDir: dir, image: image(Array(48).fill(0x44)) });
+    assert.equal(result.comparison, "last-upload");
+    assert.equal(result.resets, 1);
+  });
+
+  test("gate: neither -> new backup (verify entry + backup entry = 2 resets), then the upload may go on", async () => {
+    await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    flash = [...Array(64).fill(0x99), ...Array(192).fill(0xff)]; // flashed with another tool
+    calls = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN, port: PROG, backupDir: dir, image: image(Array(32).fill(0x22)) });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.comparison, "new-backup");
+    assert.equal(result.resets, 2);
+    assert.deepEqual(calls, ["touch", `avrdude verify ${BL_NEW}`, "touch", `avrdude read ${BL_NEW}`]);
+    assert.ok(result.newBackup && fs.readFileSync(result.newBackup.imagePath, "utf8").includes(":10000000"));
+  });
+
+  test("gate: the bootloader port does not appear -> no avrdude call and no upload (fail safe)", async () => {
+    await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    blMode = "never";
+    calls = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN, port: PROG, backupDir: dir, image: image(Array(32).fill(0x22)) });
+    assert.equal(result.ok, false);
+    assert.equal(result.errorCode, "FLASH_CHECK_FAILED");
+    assert.match(result.error!, /Nothing was uploaded/);
+    assert.ok(!calls.some((c) => c.startsWith("avrdude")));
+  });
+
+  test("gate: the program port does not come back after the verify -> no upload, recovery text", async () => {
+    await backupFirmware(deps(), { fqbn: FQBN, port: PROG, backupDir: dir });
+    returnMode = "never";
+    const result = await checkBackupGate(deps(), { fqbn: FQBN, port: PROG, backupDir: dir, image: image(Array(32).fill(0x22)) });
+    assert.equal(result.ok, false);
+    assert.equal(result.errorCode, "FLASH_CHECK_FAILED");
+    assert.match(result.error!, /RST to GND two times quickly/);
+  });
+});
+
+describe("ESP8266 erase option and the upload record when the gate is off", () => {
+  const espPort = "/dev/cu.usbserial-240";
+  const FQBN_NONE = "esp8266:esp8266:nodemcuv2:wipe=none";
+  const FQBN_ALL = "esp8266:esp8266:nodemcuv2:wipe=all";
+  const FLASH = 1024 * 1024;
+  let dir: string;
+  let work: string;
+  let espFlash: Buffer;
+  let log: string[];
+
+  const deps = (): FirmwareDeps => ({
+    cliPath: "arduino-cli",
+    pathEnv: "",
+    fileExists: () => false,
+    now: () => new Date(2026, 10, 28, 10, 0, log.length),
+    run: async (command, args) => {
+      if (command === "arduino-cli" && args[0] === "board" && args[1] === "list") {
+        return ok(JSON.stringify({ detected_ports: [{ port: { address: espPort, properties: { vid: "0x1A86", pid: "0x7523" } } }] }));
+      }
+      if (command === "arduino-cli" && args[1] === "details") return failed("platform not installed");
+      if (command === "arduino-cli" && args[0] === "compile") {
+        return ok(`build.path=${work}\nbuild.project_name=probe.ino\n`);
+      }
+      if (command === "python3" && args.includes("version")) return ok("esptool.py v4.7.0\n4.7.0");
+      if (command === "python3" && args.includes("flash_id")) return ok("Chip is ESP8266EX\nMAC: 84:cc:a8:b0:07:90\nManufacturer: 20\nDevice: 4016\nDetected flash size: 1MB\n");
+      if (command === "python3" && args.includes("read_mac")) return ok("Chip is ESP8266EX\nMAC: 84:cc:a8:b0:07:90\n");
+      if (command === "python3" && args.includes("verify_flash")) {
+        log.push(`verify ${fs.statSync(args[args.length - 1]).size}`);
+        const file = fs.readFileSync(args[args.length - 1]);
+        return file.equals(espFlash.subarray(0, file.length)) ? ok("-- verify OK (digest matched)") : { ...failed("-- verify FAILED (digest mismatch)"), code: 2 };
+      }
+      if (command === "python3" && args.includes("read_flash")) {
+        log.push("read");
+        fs.writeFileSync(args[args.length - 1], espFlash);
+        return ok("Read 1048576 bytes at 0x00000000");
+      }
+      return failed(`unexpected command ${command} ${args.join(" ")}`);
+    }
+  });
+  const espImage = (bytes: number, fill: number): UploadImage => {
+    const file = path.join(work, `probe-${bytes}-${fill}.bin`);
+    fs.writeFileSync(file, Buffer.alloc(bytes, fill));
+    return { path: file, format: "bin" };
+  };
+  const board: BoardIdentity = { family: "esp8266", fqbn: FQBN_ALL, port: espPort, usb: null, mac: "84:cc:a8:b0:07:90" };
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "wipe-backups-"));
+    work = fs.mkdtempSync(path.join(os.tmpdir(), "wipe-images-"));
+    espFlash = Buffer.alloc(FLASH, 0xff);
+    log = [];
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(work, { recursive: true, force: true });
+  });
+
+  test("the wipe option is read from the FQBN", () => {
+    assert.equal(espWipeOption("esp8266:esp8266:nodemcuv2:wipe=all"), "all");
+    assert.equal(espWipeOption("esp8266:esp8266:nodemcuv2:xtal=80,wipe=sdk,baud=115200"), "sdk");
+    assert.equal(espWipeOption("esp8266:esp8266:nodemcuv2"), null);
+    assert.equal(erasesMoreThanSketch("esp8266:esp8266:nodemcuv2:wipe=none"), false);
+    assert.equal(erasesMoreThanSketch("esp8266:esp8266:nodemcuv2"), false);
+    assert.equal(erasesMoreThanSketch("esp8266:esp8266:nodemcuv2:wipe=sdk"), true);
+    assert.equal(erasesMoreThanSketch("esp8266:esp8266:nodemcuv2:wipe=all"), true);
+  });
+
+  test("wipe=none: the normal program-region check", async () => {
+    espFlash.fill(0x11, 0, 6000);
+    await backupFirmware(deps(), { fqbn: FQBN_NONE, port: espPort, backupDir: dir });
+    log = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN_NONE, port: espPort, backupDir: dir, image: espImage(5000, 0x22) });
+    assert.equal(result.comparison, "backup");
+    assert.deepEqual(result.region, { offset: 0, bytes: 8192 });
+  });
+
+  test("wipe=all: the whole flash must be saved - a changed area outside the program makes a new backup", async () => {
+    espFlash.fill(0x11, 0, 6000);
+    await backupFirmware(deps(), { fqbn: FQBN_ALL, port: espPort, backupDir: dir });
+    espFlash.fill(0x77, 500000, 510000); // Wi-Fi settings / file system changed since the backup
+    log = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN_ALL, port: espPort, backupDir: dir, image: espImage(5000, 0x22) });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.comparison, "new-backup", "with wipe=all that area would be lost");
+    assert.deepEqual(result.region, { offset: 0, bytes: FLASH });
+    assert.ok(log.includes("read"));
+  });
+
+  test("wipe=all: a full backup that equals the flash passes, and the compared region is the whole flash", async () => {
+    espFlash.fill(0x11, 0, 6000);
+    await backupFirmware(deps(), { fqbn: FQBN_ALL, port: espPort, backupDir: dir });
+    log = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN_ALL, port: espPort, backupDir: dir, image: espImage(5000, 0x22) });
+    assert.equal(result.comparison, "backup");
+    assert.deepEqual(result.region, { offset: 0, bytes: FLASH });
+    assert.deepEqual(log, [`verify ${FLASH}`]);
+  });
+
+  test("wipe=all: an upload record never counts (it covers the program only)", async () => {
+    espFlash.fill(0x11, 0, 6000);
+    await backupFirmware(deps(), { fqbn: FQBN_ALL, port: espPort, backupDir: dir });
+    const uploaded = espImage(5000, 0x33);
+    writeUploadRecord(deps(), { backupDir: dir, board, image: uploaded });
+    espFlash.fill(0xff, 0, 8192);
+    fs.readFileSync(uploaded.path).copy(espFlash, 0); // flash = last upload, but not the old backup
+    log = [];
+    const result = await checkBackupGate(deps(), { fqbn: FQBN_ALL, port: espPort, backupDir: dir, image: espImage(5000, 0x44) });
+    assert.equal(result.comparison, "new-backup");
+    const noWipe = await checkBackupGate(deps(), { fqbn: FQBN_NONE, port: espPort, backupDir: dir, image: espImage(5000, 0x44) });
+    assert.equal(noWipe.comparison, "last-upload");
+  });
+
+  test("upload record when the gate is off: image and board identity are found, the record is written", async () => {
+    const built = path.join(work, "probe.ino.bin");
+    fs.writeFileSync(built, Buffer.alloc(1234, 0x5a));
+    const prepared = await prepareUploadRecord(deps(), { backupDir: dir, fqbn: FQBN_NONE, port: espPort, sketchPath: "/s/probe" });
+    assert.ok("target" in prepared, "reason" in prepared ? prepared.reason : "");
+    assert.equal(prepared.target.board.mac, "84:cc:a8:b0:07:90");
+    assert.equal(prepared.target.image.path, built);
+    const written = writeUploadRecord(deps(), prepared.target);
+    assert.equal(written.record.mac, "84:cc:a8:b0:07:90");
+    assert.equal(written.record.image.bytes, 1234);
+    assert.ok(findLastUpload(dir, prepared.target.board), "the next checked upload finds it");
+  });
+
+  test("upload record when the gate is off: no image or no identity -> a reason, never an error", async () => {
+    const noImage = await prepareUploadRecord(deps(), { backupDir: dir, fqbn: FQBN_NONE, port: espPort, sketchPath: "/s/probe" });
+    assert.ok("reason" in noImage && /does not exist/.test(noImage.reason));
+    fs.writeFileSync(path.join(work, "probe.ino.bin"), "x");
+    assert.ok("reason" in (await prepareUploadRecord(deps(), { backupDir: undefined, fqbn: FQBN_NONE, port: espPort, sketchPath: "/s" })));
+    assert.ok("reason" in (await prepareUploadRecord(deps(), { backupDir: dir, fqbn: undefined, port: espPort, sketchPath: "/s" })));
   });
 });
